@@ -350,7 +350,7 @@ body.play #play{display:block}
 </div>
 <!-- avatar selection screen -->
 <div id="selUI">
-  <div id="selTop" class="rglass">Secretariat Building &middot; 2050<b>Choose your avatar</b></div>
+  <div id="selTop" class="rglass">Secretariat Building &middot; 2050<b id="avatarStatus" role="status">Choose your avatar</b></div>
   <div id="selInfo" class="rglass">
     <div class="selNum"><span id="selN">01</span><i>/ 09</i></div>
     <h2 id="selRole">Shreya</h2>
@@ -1100,26 +1100,73 @@ function localPerson(name){
   });
   return localLoads[name];
 }
+// Share indexed geometry, but give each delegate independent bones and materials.
+window.rigData={};
+var rigLoads={};
+function rigTemplate(name){
+  if(!rigLoads[name])rigLoads[name]=new Promise(function(resolve,reject){
+    var script=document.createElement('script');
+    script.src='rigs/'+name+'.js';
+    script.onerror=reject;
+    script.onload=function(){resolve(window.rigData[name]);};
+    document.head.appendChild(script);
+  }).then(function(data){
+    var raw=atob(data.bytes),packed=new Uint8Array(raw.length);
+    for(var i=0;i<raw.length;i++)packed[i]=raw.charCodeAt(i);
+    var bytes=fflate.unzlibSync(packed),g=new THREE.BufferGeometry(),offset=0;
+    data.attributes.forEach(function(a){
+      var Type=a[2]==='Float32Array'?Float32Array:Uint16Array;
+      var arr=new Type(bytes.buffer,bytes.byteOffset+offset,a[3]);
+      g.setAttribute(a[0],new THREE.BufferAttribute(arr,a[1]));
+      offset+=arr.byteLength;
+    });
+    g.setIndex(new THREE.BufferAttribute(new Uint16Array(bytes.buffer,bytes.byteOffset+offset,(bytes.length-offset)/2),1));
+    data.groups.forEach(function(group){g.addGroup(group.start,group.count,group.materialIndex);});
+    data.geometry=g;
+    delete data.bytes;
+    return data;
+  });
+  return rigLoads[name];
+}
+function instantiateRig(data){
+  var mesh,nodes=data.nodes.map(function(info){
+    var n;
+    if(info[0]==='SkinnedMesh'){
+      n=mesh=new THREE.SkinnedMesh(data.geometry,data.materials.map(function(name){return {name:name};}));
+    }else n=info[0]==='Bone'?new THREE.Bone():new THREE.Group();
+    n.name=info[1];n.position.fromArray(info[3]);n.quaternion.fromArray(info[4]);n.scale.fromArray(info[5]);
+    return n;
+  });
+  data.nodes.forEach(function(info,i){if(info[2]>=0)nodes[info[2]].add(nodes[i]);});
+  var bones=data.bones.map(function(i){return nodes[i];});
+  mesh.bind(new THREE.Skeleton(bones,data.inverses.map(function(m){return new THREE.Matrix4().fromArray(m);})),new THREE.Matrix4().fromArray(data.bind));
+  return nodes[0];
+}
 function loadRig(name,cb){
   var dir='people/'+name+'/',assets;
   function rtex(u){
     if(!texCache[u]){
-      var t=TLd.load(assets?assets[u.slice(dir.length)]:u);
+      var t=TLd.load(assets?assets[u.slice(dir.length)]:u,undefined,undefined,function(){t.loadFailed=true;});
       t.anisotropy=maxAniso;texCache[u]=t;
     }
     return texCache[u];
   }
   function failed(err){console.error('Cannot load avatar',name,err);cb(null);}
-  if(!THREE.FBXLoader)return failed('Missing FBXLoader');
-  var loader=new THREE.FBXLoader();
-  if(location.protocol==='file:'){
-    localPerson(name).then(function(pack){
+  var local=location.protocol==='file:'?localPerson(name):Promise.resolve(null);
+  Promise.all([local,rigTemplate(name)]).then(function(parts){
+    assets=parts[0];
+    return instantiateRig(parts[1]);
+  }).then(ready,function(err){
+    console.warn('Using original FBX for '+name,err);
+    var loader=new THREE.FBXLoader();
+    if(location.protocol!=='file:')return loader.load(dir+name+'.fbx',ready,undefined,failed);
+    local.then(function(pack){
       assets=pack;
       var raw=atob(pack[name+'.fbx']),bytes=new Uint8Array(raw.length);
       for(var i=0;i<raw.length;i++)bytes[i]=raw.charCodeAt(i);
       return loader.parse(bytes.buffer,dir);
     }).then(ready,failed);
-  }else loader.load(dir+name+'.fbx',ready,undefined,failed);
+  });
   function ready(o){
     var mats=[];
     o.traverse(function(k){
@@ -1216,7 +1263,7 @@ function walkPose(a,b,fig){
 function attachRig(a,name){
   loadRig(name,function(r){
     if(!r)return;
-    a.rig=r;a.g.add(r.o);a.body.visible=false;a.mats=r.mats;ghost(a);
+    a.rig=r;a.g.add(r.o);a.g.remove(a.body);a.mats=r.mats;ghost(a);
     poseRig(a,a.ph,0,0,0);
   });
 }
@@ -1437,7 +1484,9 @@ function renderLobby(dt){
   LB.brass.emissiveIntensity=ready?(LB.hover?.9:.35+.3*Math.sin(time*3)):0;
   LB.gap.material.opacity=.4+(reduce?0:.15*Math.sin(time*2))+(LB.hover?.25:0);
   LB.inSession.visible=reduce||Math.sin(time*2.4)>-.3;
-  LB.people.forEach(function(a){if(!a.rig||!a.holder.visible)return;var t=time+a.ph,talk=a.talker&&!reduce&&Math.sin(t*.45)>0,
+  LB.people.forEach(function(a){if(!a.rig||!a.holder.visible)return;
+    if(a.lastPose!==undefined&&(reduce||time-a.lastPose<1/24))return;
+    a.lastPose=time;var t=time+a.ph,talk=a.talker&&!reduce&&Math.sin(t*.45)>0,
     op=talk?(.3+.7*Math.abs(Math.sin(t*13)))*(.5+.5*Math.sin(t*3.7)):0,bl=((t*.27)%1)>.975?1:0;poseRig(a,reduce?0:t,talk,op,bl);});
   updateLobbyUI();
   renderer.render(lobby,lcam);
@@ -1471,6 +1520,7 @@ var sel=new THREE.Scene();
 })();
 function selLoad(){
   if(SEL.built)return;SEL.built=true;
+  $('avatarStatus').textContent='Loading avatars…';
   var th=$('selThumbs');
   LAVS.forEach(function(n,i){
     var holder=grp(0,.12,0,0,sel),g=new THREE.Group();holder.add(g);holder.visible=false;
@@ -1507,7 +1557,15 @@ function selPick(i){
   if(bs[i]&&bs[i].scrollIntoView)bs[i].scrollIntoView({block:'nearest',inline:'center'});
 }
 function renderSel(dt){
-  if(SEL.shots.length)selShoot(SEL.shots.shift());
+  if(SEL.shots.length){
+    var shot=SEL.shots.shift(),rig=SEL.av[shot].rig;
+    if(rig.mats.every(function(m){return !m.map||m.map.image||m.map.loadFailed;})){
+      selShoot(shot);
+      SEL.ready=(SEL.ready||0)+1;
+      $('avatarStatus').textContent=SEL.ready===LAVS.length?'Choose your avatar':'Avatars ready · '+SEL.ready+' / '+LAVS.length;
+    }
+    else SEL.shots.push(shot);
+  }
   var a=SEL.av[SEL.i];
   SEL.av.forEach(function(x,j){x.holder.visible=j===SEL.i;});
   if(!SEL.drag&&!reduce)SEL.ry+=dt*.22;
@@ -2030,7 +2088,9 @@ function buildScene(sc){
 }
 function setScenario(sc){
   buildScene(sc);seatPlayer(sc);
-  SCEN.forEach(function(s){if(s.grp)s.grp.visible=s===sc;});
+  SCEN.forEach(function(s){if(s.grp&&s!==sc)room.remove(s.grp);});
+  if(!sc.grp.parent)room.add(sc.grp);
+  sc.grp.visible=true;
   SC=sc;BEATS=sc.beats;NAMES=sc.names;CAMS=sc.cams;AV=sc.AV;OBSA=sc.OBSA;spots=sc.spots;
   $('session').innerHTML='Fictional scenario · 2050<b>'+sc.sessionT+'</b>';
   buildCards(sc);applyRoom(sc.room);voiceMap=null;
@@ -2273,7 +2333,7 @@ function step(d){
 }
 function goCam(c){camFrom=Object.assign({},camCur);var dp=c.phi-camFrom.phi;while(dp>Math.PI)dp-=Math.PI*2;while(dp<-Math.PI)dp+=Math.PI*2;camFrom.dphi=dp;camTo=c;camT=0;}
 var curT=new THREE.Vector3(0,1.3,-1);
-buildScene(SCEN[0]);   // load the first session's people early
+// Defer chamber construction until the visitor chooses a session.
 $('bNext').addEventListener('click',function(){step(1);});
 $('bPrev').addEventListener('click',function(){step(-1);});
 $('bExit').addEventListener('click',function(){exitRoom();});
@@ -2316,6 +2376,7 @@ window.addEventListener('keydown',function(e){
 function fade(on,t,s,cb){var f=$('fade');$('fadeT').textContent=t||'';$('fadeS').textContent=s||'';f.classList.toggle('on',on);setTimeout(cb||function(){},reduce?0:850);}
 function enterRoom(){
   if(inside||lobbyOn||selOn||entering)return;entering=true;fly=null;
+  selLoad();
   fade(true,'Secretariat Building','Choose your avatar',function(){
     enterSelect();
     setTimeout(function(){fade(false);entering=false;},reduce?0:250);
@@ -2324,6 +2385,7 @@ function enterRoom(){
 function enterChamber(){
   if(inside||entering)return;entering=true;
   var sc=SCEN[LB.scen||0];
+  buildScene(sc);
   fade(true,sc.fadeT,sc.fadeS,function(){
     lobbyOn=false;document.body.classList.remove('lobby');canvas.style.cursor='';
     inside=true;document.body.classList.add('inside');controls.enabled=false;
@@ -2433,7 +2495,9 @@ function animatePerson(a,dt){
     a.g.position.x=0;}
   var talk=a.talk&&!reduce;
   if(a.rig){
-    if(a.seated&&!talk&&a.posed&&a!==AV.chair)return;
+    if(!a.rig.o.visible||!a.g.visible)return;
+    if(!talk&&a.posed&&!a.wasTalking&&(reduce||time-a.lastPose<1/24))return;
+    a.lastPose=time;a.wasTalking=talk;
     var op=talk?(.3+.7*Math.abs(Math.sin(t*13)))*(.5+.5*Math.sin(t*3.7)):0,bl=((t*.27)%1)>.975?1:0;
     poseRig(a,t*k,talk,op,bl);a.posed=true;return;
   }
@@ -2450,6 +2514,13 @@ function animatePerson(a,dt){
     else{a.aR.sh.rotation.set(-.32+br,0,-.06);a.aR.el.rotation.x=-.75;}
   }
 }
+// Cull whole characters with a conservative bound around standing and seated poses.
+var roomFrustum=new THREE.Frustum(),roomProjection=new THREE.Matrix4(),personBounds=new THREE.Sphere(new THREE.Vector3(),1.55);
+function updateVisibility(a){
+  if(!a.rig)return;
+  personBounds.center.copy(a.holder.position);personBounds.center.y+=.85;
+  a.rig.o.visible=roomFrustum.intersectsSphere(personBounds);
+}
 function renderRoom(dt){
   if(BEATS[beat].card){
     // slow overhead orbit behind the story cards; remember where it is so the next move starts from here
@@ -2461,7 +2532,10 @@ function renderRoom(dt){
     placeCam(camCur,reduce?0:Math.sin(time*.25)*.015);
   }
   globe.rotation.y+=dt*.25*(reduce?0:1);
-  Object.keys(AV).forEach(function(k){animatePerson(AV[k],dt);});
+  rcam.updateMatrixWorld();
+  roomFrustum.setFromProjectionMatrix(roomProjection.multiplyMatrices(rcam.projectionMatrix,rcam.matrixWorldInverse));
+  OBSA.forEach(updateVisibility);
+  Object.keys(AV).forEach(function(k){updateVisibility(AV[k]);animatePerson(AV[k],dt);});
   KS().forEach(function(k){spots[k].intensity+=((AV[k].talk?1.6:.55)*(k==='C'?AV.C.vis:1)-spots[k].intensity)*Math.min(1,dt*3);});
   // cards above heads
   var w=window.innerWidth,h=window.innerHeight,card=!!BEATS[beat].card,AVOID=['session','analysis','play'].map(function(id){var e=$(id);return getComputedStyle(e).display==='none'||e.style.opacity==='0'?null:e.getBoundingClientRect();});
@@ -2523,6 +2597,11 @@ function frame(){
   Object.keys(tags).forEach(function(id){v3.copy(tagPos[id]).project(camera);var t=tags[id];
     if(v3.z>1||v3.z<-1){t.style.visibility='hidden';return;}t.style.visibility='visible';
     t.style.transform='translate('+((v3.x*.5+.5)*w).toFixed(1)+'px,'+((-v3.y*.5+.5)*h).toFixed(1)+'px) translate(-50%,-50%)';});
+  // Full-resolution campus shadows; moving cars need a refresh only at 24 Hz.
+  sun.shadow.autoUpdate=false;
+  if(!sun.userData.nextShadow||time>=sun.userData.nextShadow){
+    sun.shadow.needsUpdate=true;sun.userData.nextShadow=time+1/24;
+  }
   renderer.render(scene,camera);
 }
 frame();
